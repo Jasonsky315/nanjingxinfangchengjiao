@@ -1,0 +1,39 @@
+name: 南京住宅每日成交抓取
+
+# UTC 12:00 = 北京时间 20:00
+# GitHub Actions 的 schedule 通常有 5-15 分钟排队延迟，属正常现象
+on:
+  schedule:
+    - cron: '0 12 * * *'
+  workflow_dispatch:      # 支持在 Actions 页面手动点一次立即运行
+
+jobs:
+  daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 抓取并写入腾讯在线文档
+        env:
+          TDOC_TOKEN: ${{ secrets.TDOC_TOKEN }}
+          TDOC_FILE_ID: ${{ secrets.TDOC_FILE_ID }}
+          TDOC_AUTH_PREFIX: ''
+          NJ_WRITE_ALL: '0'        # 改为 '1' 则在线文档写入全部 1800+ 住宅楼盘明细
+          NJ_FORCE: '0'
+        run: python cloud_job.py
+
+      # 全量原始楼栋快照（含未过滤的车库等数据）保留 90 天，可随时下载核对
+      - name: 归档原始快照
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: njhouse-snapshot-${{ github.run_id }}
+          path: 快照/
+          retention-days: 90

@@ -1,0 +1,12 @@
+# 凭据绝不入库
+.env
+*.token
+*.key
+
+# 运行产物
+快照/
+简报数据/
+.publish_stage/
+space.mjs
+__pycache__/
+*.pyc
