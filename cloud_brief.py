@@ -44,6 +44,12 @@ SHEET_DIST = "各区每日汇总"
 SHEET_PROJ = "楼盘每日成交"
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))  # 云端 runner 为 UTC，页面时间统一按北京时间
 
+# 重点分析区域：按网站原始标签匹配，江北新区不与浦口区/六合区归并
+FOCUS_DISTRICTS = [
+    {"key": "jiangbei", "label": "江北新区", "match": lambda s: s.startswith("江北新区")},
+    {"key": "jianye", "label": "建邺区", "match": lambda s: s == "建邺区"},
+]
+
 DEFAULT_PAGE_ID = "01MAEB5XSC42Y25ECNREAZN5WA"
 ISSUE_BASE = dt.date(2026, 12, 22)
 
@@ -104,6 +110,64 @@ def read_sheet(cli, file_id, name, chunk=800):
 
 
 # ---------------------------------------------------------------- 计算
+def build_focus(districts, dist_rows, proj_rows, day_list, pm, date_str, prev_date,
+                ym, city_total, month_total, chg):
+    """重点区域（江北新区 / 建邺区）当日与当月楼盘榜及汇总。"""
+    out = []
+    for fd in FOCUS_DISTRICTS:
+        match = fd["match"]
+        seen = set()
+        for r in dist_rows + proj_rows:
+            name = str(r.get("区域") or "").strip()
+            if match(name):
+                seen.add(name)
+        d_cur = [x for x in districts if match(x["dist"])]
+        day_book = sum(x["book"] for x in d_cur)
+        day_sold = sum(x["sold"] for x in d_cur)
+        day_total = day_book + day_sold
+        day_proj = sum(x["active_projects"] for x in d_cur)
+
+        prev_total = 0
+        if prev_date:
+            for r in dist_rows:
+                if str(r.get("数据日期") or "").strip()[:10] == prev_date and match(str(r.get("区域") or "").strip()):
+                    prev_total += n(r.get("认购")) + n(r.get("成交"))
+
+        m_book = m_sold = 0
+        for k, p in pm.items():
+            if match(p["dist"]):
+                m_book += p["book"]
+                m_sold += p["sold"]
+        m_total = m_book + m_sold
+
+        t_day = [x for x in day_list if match(x["dist"])]
+        t_month = [p for p in pm.values() if match(p["dist"]) and p["total"] > 0]
+        t_day.sort(key=lambda x: (-x["total"], -x["sold"], x["name"]))
+        t_month.sort(key=lambda x: (-x["total"], -x["sold"], x["name"]))
+
+        out.append({
+            "key": fd["key"],
+            "label": fd["label"],
+            "labels": sorted(seen),
+            "day": {
+                "book": day_book, "sold": day_sold, "total": day_total,
+                "active_projects": day_proj,
+                "share": round(day_total / city_total * 100, 1) if city_total else 0.0,
+                "chg_total": chg(day_total, prev_total) if prev_date else None,
+                "prev_total": prev_total if prev_date else None,
+                "project_count": len(t_day),
+            },
+            "month": {
+                "book": m_book, "sold": m_sold, "total": m_total,
+                "share": round(m_total / month_total * 100, 1) if month_total else 0.0,
+                "project_count": len(t_month),
+            },
+            "top_day": t_day[:10],
+            "top_month": t_month[:10],
+        })
+    return out
+
+
 def build_data(city_rows, dist_rows, proj_rows, date_str):
     city_by_date = {}
     for r in city_rows:
@@ -253,6 +317,9 @@ def build_data(city_rows, dist_rows, proj_rows, date_str):
             "total": m_book + m_sold, "days": len(m_dates),
         },
         "districts": districts,
+        "focus_districts": build_focus(
+            districts, dist_rows, proj_rows, day_list, pm, date_str, prev_date,
+            ym, city_total, m_book + m_sold, chg),
         "top_projects_day": top_day,
         "top_projects_month": top_month,
         "daily_trend": daily_trend,
@@ -278,6 +345,7 @@ def _manifest(data, date_str):
             {"id": "overview", "title": "今日三句话", "anchor": "overview"},
             {"id": "city", "title": "全市成交", "anchor": "city"},
             {"id": "districts", "title": "各区成交", "anchor": "districts"},
+            {"id": "focus", "title": "江北新区与建邺区", "anchor": "focus"},
             {"id": "projects", "title": "重点楼盘", "anchor": "projects"},
             {"id": "trend", "title": "成交趋势", "anchor": "trend"},
             {"id": "notes", "title": "口径说明", "anchor": "notes"},

@@ -38,6 +38,8 @@ def llm_analysis(data):
 
 全市：认购{city['book']}套、成交{city['sold']}套、合计{city['total']}套，有成交楼盘{city['active_projects']}个/共{city['total_projects']}个。
 各区成交前三：{', '.join(x['dist']+str(x['total'])+'套' for x in data['districts'][:3])}。
+重点区域（按网站原始标签分列，不做归并）：
+{chr(10).join('- '+f['label']+'：当日认购'+str(f['day']['book'])+'/成交'+str(f['day']['sold'])+'/合计'+str(f['day']['total'])+'套，当月累计'+str(f['month']['total'])+'套；当日前三楼盘 '+('、'.join(p['name']+str(p['total'])+'套' for p in f['top_day'][:3]) or '无') for f in data.get('focus_districts', []))}
 当日重点楼盘（认购/成交/合计/最新推售时间/推售套数）：
 {chr(10).join(f"- {p['name']}（{p['dist']}）{p['book']}/{p['sold']}/{p['total']}，{p['launch_date'] or '无'} {p['launch_new'] or 0}套" for p in top)}
 
@@ -45,6 +47,10 @@ def llm_analysis(data):
 {{
   "headline": "一句话标题，不超过25字",
   "points": ["结论1（含数据）", "结论2（含数据）", "结论3（含数据）"],
+  "focus": {{
+    "江北新区": "基于当日与当月成交数据的简要概括分析，2-3句，不臆测外部信息",
+    "建邺区": "基于当日与当月成交数据的简要概括分析，2-3句，不臆测外部信息"
+  }},
   "analysis": {{
     "楼盘名": "该楼盘成交情况的客观分析，1-2句，说明数据特征（如认购多成交少=待转化、成交多认购少=前期认购落地、推售时间与当前成交的关系），不要编造开盘价、地铁、学区等未提供的信息"
   }}
@@ -103,6 +109,50 @@ def fallback_analysis(data):
     return analysis
 
 
+def focus_analysis(data, ai=None):
+    """江北新区 / 建邺区概括分析：优先用大模型结果，否则纯数据驱动。"""
+    ai_focus = (ai or {}).get("focus") or {}
+    out = {}
+    ym = data["month"]["ym"]
+    for f in data.get("focus_districts", []):
+        label = f["label"]
+        if isinstance(ai_focus, dict) and ai_focus.get(label):
+            out[label] = ai_focus[label]
+            continue
+        d, m = f["day"], f["month"]
+        tags = "、".join(f["labels"]) if f["labels"] else label
+        bits = [
+            f"按网站原始标签「{tags}」统计，当日认购 {d['book']} 套、成交 {d['sold']} 套，合计 {d['total']} 套，"
+            f"占全市 {d['share']}%，涉及 {d['project_count']} 个有成交楼盘"
+        ]
+        if d["book"] > 0 and d["sold"] == 0:
+            bits.append("当日全部为认购、尚无签约成交，后续关注认购转成交节奏")
+        elif d["book"] == 0 and d["sold"] > 0:
+            bits.append("当日全部为成交、无新增认购，以签约落地为主")
+        elif d["book"] > 0 and d["sold"] > 0:
+            bits.append("认购与成交同步推进")
+        bits.append(
+            f"当月（{ym}）累计 {m['total']} 套（认购 {m['book']} / 成交 {m['sold']}），"
+            f"占全市当月 {m['share']}%，覆盖 {m['project_count']} 个楼盘"
+        )
+        if f["top_day"]:
+            lead = "、".join(
+                f"{p['name']} {p['total']} 套（认购 {p['book']} / 成交 {p['sold']}）"
+                for p in f["top_day"][:3]
+            )
+            top_n = f["top_day"][:3]
+            top3 = sum(p["total"] for p in top_n)
+            conc = f"，前 {len(top_n)} 个楼盘合计 {top3} 套、占该区当日 {round(top3 / d['total'] * 100, 1)}%" if d["total"] else ""
+            bits.append(f"当日楼盘前列：{lead}{conc}")
+        if f["top_month"]:
+            lead_m = "、".join(f"{p['name']} {p['total']} 套" for p in f["top_month"][:3])
+            bits.append(f"当月累计前列：{lead_m}")
+        if f["key"] == "jiangbei":
+            bits.append("江北新区为功能区，与浦口区、六合区按原始标签分列，未做归并")
+        out[label] = "；".join(bits) + "。"
+    return out
+
+
 # ---------------------------------------------------------------- HTML 渲染
 def fmt_chg(v):
     if v is None:
@@ -147,6 +197,52 @@ def render_trend_svg(trend):
             + pts("book", "#2B54C7", "line-book")
             + pts("sold", "#C23A30", "line-sold")
             + "".join(labels) + "</svg>")
+
+
+def render_focus_table(rows, when):
+    """重点区域楼盘榜（当日 / 当月，含认购与成交）。"""
+    if not rows:
+        return f'<div class="empty"><b>暂无有成交楼盘</b>{when}该区域无新建商品住宅认购或成交记录。</div>'
+    tr = "".join(
+        f"<tr><td class='rk'>{i:02d}</td><td>{e(x['name'])}</td><td>{e(x['dist'])}</td>"
+        f"<td>{x['book']}</td><td>{x['sold']}</td><td class='n'>{x['total']}</td></tr>"
+        for i, x in enumerate(rows, 1)
+    )
+    return ('<div class="tw"><table><thead><tr><th class="rk">#</th><th>楼盘</th><th>原始区域标签</th>'
+            '<th>认购</th><th>成交</th><th>合计</th></tr></thead>'
+            f'<tbody>{tr}</tbody></table></div>')
+
+
+def render_focus(data, ai=None):
+    """江北新区 / 建邺区专题：当日与当月 TOP10 楼盘 + 概括分析。"""
+    focus = data.get("focus_districts") or []
+    if not focus:
+        return ""
+    summary = focus_analysis(data, ai)
+    d_short, ym = data["meta"]["data_date"], data["month"]["ym"]
+    out = ['<section id="focus" data-track-section="focus"><h2>重点区域：江北新区 / 建邺区</h2>']
+    for f in focus:
+        d, m = f["day"], f["month"]
+        out.append('<div class="focus-block">')
+        out.append(f'<h3 class="focus-title">{e(f["label"])}'
+                   f'<small>原始标签：{e("、".join(f["labels"]) or "-")}</small></h3>')
+        out.append(
+            '<dl class="focus-kpis">'
+            f'<div><dt>当日合计</dt><dd>{d["total"]}<small>套 · 占全市 {d["share"]}%</small></dd></div>'
+            f'<div><dt>当日认购 / 成交</dt><dd>{d["book"]} / {d["sold"]}<small>套</small></dd></div>'
+            f'<div><dt>当月累计</dt><dd>{m["total"]}<small>套 · 占全市 {m["share"]}%</small></dd></div>'
+            '</dl>'
+        )
+        out.append(f'<p class="focus-note">{e(summary.get(f["label"], ""))}</p>')
+        out.append(f'<h4 class="subhead">当日成交前10楼盘（实际 {len(f["top_day"])} 个 · {e(d_short)}）</h4>')
+        out.append(render_focus_table(f["top_day"], e(d_short)))
+        out.append(f'<h4 class="subhead">当月成交前10楼盘（实际 {len(f["top_month"])} 个 · {e(ym)} 累计）</h4>')
+        out.append(render_focus_table(f["top_month"], f"{e(ym)} 月"))
+        out.append('</div>')
+    out.append('<p class="rule-note"><b>分列口径</b>　江北新区按网站原始标签「江北新区(浦口区)」「江北新区(六合区)」统计，'
+               '与浦口区、六合区分列，不做归并；榜单按认购+成交合计降序，单位：套，仅含新建商品住宅。</p>')
+    out.append('</section>')
+    return "\n".join(out)
 
 
 def render_html(data, ai, issue_no):
@@ -200,6 +296,9 @@ def render_html(data, ai, issue_no):
         )
     plist_html = "".join(plist)
 
+    # 重点区域（江北新区 / 建邺区）
+    focus_html = render_focus(data, ai)
+
     # 趋势
     svg = render_trend_svg(data["daily_trend"])
     if svg:
@@ -250,7 +349,19 @@ table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:9px 4px;border-bottom:1px solid var(--grid);text-align:right;white-space:nowrap}
 th{font-size:12px;color:var(--faint);font-weight:500;border-bottom:1px solid var(--rule)}
 th:first-child,td:first-child{text-align:left;white-space:normal}
+th.rk,td.rk{text-align:center;color:var(--faint);font-size:12px;white-space:nowrap}
 td.n{font-weight:600}tr:last-child td{border-bottom:0}
+.focus-block{margin-top:30px}
+.focus-block:first-of-type{margin-top:0}
+.focus-title{font-size:17px;margin:0 0 12px;font-weight:700}
+.focus-title small{display:block;font-size:12px;color:var(--faint);font-weight:400;margin-top:2px}
+.focus-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--rule);border:1px solid var(--rule)}
+.focus-kpis div{background:var(--bg);padding:10px}
+.focus-kpis dt{font-size:12px;color:var(--faint);margin:0 0 2px}
+.focus-kpis dd{margin:0;font-size:18px;font-weight:700}
+.focus-kpis dd small{display:block;font-size:11px;color:var(--dim);font-weight:400}
+.focus-note{font-size:13px;color:var(--dim);margin:12px 0 16px;line-height:1.8}
+.subhead{font-size:14px;font-weight:600;margin:18px 0 8px;color:var(--ink)}
 .tw{overflow-x:auto}.tnote{font-size:13px;color:var(--dim);margin:12px 0 0}
 .plist{list-style:none;margin:0;padding:0}
 .plist li{padding:14px 0;border-top:1px solid var(--grid)}
@@ -270,6 +381,7 @@ footer{margin-top:44px;padding-top:18px;border-top:1px solid var(--rule);font-si
 @media (max-width:600px){.wrap{padding-top:20px}.org{margin-bottom:32px}
 .facts{display:grid;grid-template-columns:1fr 1fr;column-gap:16px}
 .kpis dd{font-size:18px}.kpis div{padding:12px 8px}
+.focus-kpis dd{font-size:16px}.focus-kpis div{padding:8px 6px}
 table{font-size:13px}th,td{padding:8px 2px}}
 """
 
@@ -308,6 +420,7 @@ table{font-size:13px}th,td{padding:8px 2px}}
  <p class="tnote">单位：套，按销售合计降序。</p>
  <p class="rule-note"><b>口径提示</b>　江北新区为功能区，与浦口区/六合区存在统计重叠，按网站原始标签分列，不做归并。</p>
 </section>
+{focus_html}
 <section id="projects" data-track-section="projects"><h2>重点楼盘</h2>
  <div class="tw"><table><thead><tr><th>楼盘</th><th>区域</th><th>认购</th><th>成交</th><th>合计</th></tr></thead>
  <tbody>{top_rows}</tbody></table></div>
