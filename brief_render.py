@@ -284,11 +284,11 @@ table{font-size:13px}th,td{padding:8px 2px}}
  <h1>{headline}</h1>
  <dl class="facts">
   <div><dt>数据日期</dt><dd>{e(d)}</dd></div>
-  <div><dt>推送时间</dt><dd>20:30</dd></div>
+  <div><dt>实际推送</dt><dd>{e(m.get('pushed_at') or m.get('generated_at') or '—')}（北京时间）</dd></div>
   <div><dt>监测范围</dt><dd>{c['total_projects']:,} 个住宅楼盘</dd></div>
   <div><dt>口径</dt><dd>新建商品住宅</dd></div>
  </dl>
- <p class="cadence">本页每天 20:30 更新，链接不变，收藏一次即可。</p>
+ <p class="cadence">本页每日更新，实际推送日期与时间见上方（北京时间，页面生成后即刻发布）；链接不变，收藏一次即可。</p>
 </header>
 <section id="overview" data-track-section="overview"><h2>今日三句话</h2>
  <ul class="points">{points_html}</ul></section>
@@ -318,7 +318,7 @@ table{font-size:13px}th,td{padding:8px 2px}}
 <section id="trend" data-track-section="trend">{trend_html}</section>
 <section id="notes" data-track-section="notes"><h2>口径说明</h2>
  <p style="font-size:14px;color:var(--dim)">统计对象为新建商品住宅。项目层要求用途含「住宅」，楼栋层排除车库、车位、地库、地下、储藏、商业、商铺、门面、办公、酒店、人防等非住宅记录。项目级「今日认购/成交」会把地下车库计入，本简报一律使用楼栋级住宅数据汇总，不含车位。</p>
- <p class="rule-note"><b>时点说明</b>　「今日认购/成交」为网站实时值，抓取时点后仍可能变动；本简报以当日 20:00 抓取数据为准。</p>
+ <p class="rule-note"><b>时点说明</b>　「今日认购/成交」为网站实时值，抓取时点后仍可能变动；本简报以 {e(m.get('captured_at') or '当日')} 的抓取数据为准。本版实际推送时间 {e(m.get('pushed_at_full') or m.get('pushed_at') or '—')}（北京时间），非固定时点。</p>
 </section>
 <section id="sources" data-track-section="sources"><h2>信息来源</h2>
  <p style="font-size:14px;color:var(--dim)">成交数据来自南京网上房地产公开楼盘表；楼盘归因基于本表成交结构与推售记录，未引入未经核实的外部信息。</p>

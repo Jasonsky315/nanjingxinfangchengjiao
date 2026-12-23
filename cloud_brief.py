@@ -42,6 +42,7 @@ import cloud_job as J  # noqa: E402
 SHEET_CITY = "全市每日汇总"
 SHEET_DIST = "各区每日汇总"
 SHEET_PROJ = "楼盘每日成交"
+BJ_TZ = dt.timezone(dt.timedelta(hours=8))  # 云端 runner 为 UTC，页面时间统一按北京时间
 
 DEFAULT_PAGE_ID = "01MAEB5XSC42Y25ECNREAZN5WA"
 ISSUE_BASE = dt.date(2026, 12, 22)
@@ -228,7 +229,10 @@ def build_data(city_rows, dist_rows, proj_rows, date_str):
     return {
         "meta": {
             "data_date": date_str,
-            "generated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "generated_at": dt.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "pushed_at": dt.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M"),
+            "pushed_at_full": dt.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "captured_at": str(cur_city.get("抓取时间") or "").strip(),
             "available_dates": dates,
             "prev_date": prev_date,
             "source": "腾讯在线表格「南京住宅成交监测（云端同步）」",
