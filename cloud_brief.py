@@ -7,7 +7,8 @@
 流程：
   读取在线表格 → 计算全市/各区/重点楼盘/日度与月度趋势
   → （可选）大模型归因 → 渲染手机端 HTML
-  → 活页 CLI 发布到固定页面（链接不变，发布后由活页自动推微信）
+  → 活页 CLI 发布到固定页面（链接不变）
+  → 校验本版是否已推微信；若被平台同日去重抑制，则强制补推一次（兜底）
 
 用法：
   python cloud_brief.py                      # 生成当天简报并发布
@@ -18,6 +19,9 @@
   TDOC_TOKEN / TDOC_FILE_ID   腾讯文档个人 Token 与在线表格 id
   LIVEPAGE_TOKEN              活页长期 API token（sk-space-...），缺省则只生成不发布
   LIVEPAGE_PAGE_ID            固定页面 id（默认已配置）
+  LIVEPAGE_FORCE_NOTIFY       1=开启发布后兜底推送（缺省开启），0=只靠平台 auto_push
+  LIVEPAGE_QUIET              1=静默发布，不提醒任何人（此时不兜底推送）
+  LIVEPAGE_MCP_URL            活页 MCP 端点（缺省见 LIVEPAGE_MCP_URL 常量）
   LLM_API_KEY                 大模型 key（可选；缺省用数据驱动分析）
 """
 
@@ -27,9 +31,11 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
@@ -52,6 +58,10 @@ FOCUS_DISTRICTS = [
 
 DEFAULT_PAGE_ID = "01MAEB5XSC42Y25ECNREAZN5WA"
 ISSUE_BASE = dt.date(2026, 12, 22)
+LIVEPAGE_MCP_URL = "https://getlivepage.com/mcp?surface=v2&toolsets=core,workspace"
+
+# publish() 完成后回填本次「微信兜底推送」结果，供主流程汇报
+PUSH_RESULT = {"state": "未执行", "detail": ""}
 
 
 def log(msg):
@@ -354,6 +364,95 @@ def _manifest(data, date_str):
     }
 
 
+def _mcp_call(token, name, arguments, timeout=30):
+    """调用活页 MCP 端点的一个工具，返回 result 字典。"""
+    url = os.environ.get("LIVEPAGE_MCP_URL", "").strip() or LIVEPAGE_MCP_URL
+    body = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Authorization": "Bearer " + token,
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8", "replace"))
+    if "error" in payload:
+        raise RuntimeError(f"MCP 错误：{payload['error']}")
+    return payload.get("result") or {}
+
+
+def _result_text(result):
+    return "\n".join(
+        c.get("text", "") for c in (result.get("content") or [])
+        if isinstance(c, dict) and c.get("type") == "text")
+
+
+def _result_records(result):
+    sc = result.get("structuredContent") or {}
+    return [r for r in (sc.get("records") or []) if isinstance(r, dict)]
+
+
+def ensure_wechat_push(token, page_id, data, date_str, version_seq=None):
+    """发布后兜底：本版若未被平台自动推微信（同日重复版本会被抑制），强制补推一次到本人微信。
+
+    返回 (是否成功/无需推送, 说明)。兜底失败不影响发布结果，但会如实写进日志。
+    """
+    if os.environ.get("LIVEPAGE_QUIET") == "1":
+        return True, "静默发布（LIVEPAGE_QUIET=1），按约定不提醒任何人"
+    if os.environ.get("LIVEPAGE_FORCE_NOTIFY", "1").strip() == "0":
+        return True, "兜底推送已关闭（LIVEPAGE_FORCE_NOTIFY=0）"
+
+    try:
+        hist = _mcp_call(token, "notify",
+                         {"action": "history", "page_id": page_id, "limit": 10})
+    except Exception as e:
+        return False, f"查询推送历史失败：{type(e).__name__}: {str(e)[:200]}"
+
+    recs = _result_records(hist)
+    if version_seq is not None:
+        done = [r for r in recs
+                if r.get("version") == version_seq and r.get("status") == "sent"]
+        if done:
+            return True, (f"平台已自动推送本版 V{version_seq}"
+                          f"（送达 {done[0].get('delivered', '?')} 人），无需兜底")
+    else:
+        now = dt.datetime.now(dt.timezone.utc)
+        for r in recs:
+            try:
+                at = dt.datetime.fromisoformat(str(r.get("at", "")).replace("Z", "+00:00"))
+            except (ValueError, TypeError):
+                continue
+            if r.get("status") == "sent" and abs((now - at).total_seconds()) < 600:
+                return True, "平台刚自动推送过（10 分钟内），无需兜底"
+
+    c = data["city"]
+    head = data["districts"][0]["dist"] if data["districts"] else "全市"
+    card = {
+        "title": f"南京住宅成交简报 {date_str[5:]}",
+        "desc": (f"单日住宅成交 {c['total']} 套（认购{c['book']}/成交{c['sold']}），"
+                 f"{head}居前，仅含新建商品住宅"),
+    }
+    try:
+        res = _mcp_call(token, "notify", {
+            "action": "push", "page_id": page_id,
+            "to": ["me"], "force": True, "card": card,
+        })
+    except Exception as e:
+        return False, f"兜底推送调用失败：{type(e).__name__}: {str(e)[:200]}"
+
+    text = _result_text(res)
+    sent = [r for r in _result_records(res) if r.get("status") == "sent"]
+    if sent and (sent[0].get("delivered") or 0) >= 1:
+        return True, f"已强制补推 V{sent[0].get('version', '?')}，送达 {sent[0].get('delivered')} 人"
+    if (res.get("structuredContent") or {}).get("pushed") is True:
+        return True, "已强制补推（平台回执 pushed=true）"
+    if "送到" in text or "已送达" in text:
+        return True, "已强制补推：" + text[:160].replace("\n", " ")
+    return False, "兜底推送未确认送达：" + (text[:200].replace("\n", " ") or "无回执")
+
+
 def publish(html_path, data, date_str):
     """用活页 CLI 发布到固定页面。返回 True/False。"""
     token = os.environ.get("LIVEPAGE_TOKEN", "").strip()
@@ -394,7 +493,13 @@ def publish(html_path, data, date_str):
     if res.returncode != 0:
         log(f"发布失败（退出码 {res.returncode}）：{err[-800:] or out[-400:]}")
         return False
-    log("发布完成；微信推送由活页 auto_push 自动执行")
+    m = re.search(r"第\s*(\d+)\s*版", out)
+    version_seq = int(m.group(1)) if m else None
+    log(f"发布完成{'：第 ' + str(version_seq) + ' 版' if version_seq else ''}，开始校验微信推送…")
+    ok, detail = ensure_wechat_push(token, page_id, data, date_str, version_seq)
+    PUSH_RESULT["state"] = "成功" if ok else "失败"
+    PUSH_RESULT["detail"] = detail
+    log(("微信兜底推送：" if ok else "[警告] 微信兜底推送：") + detail)
     return True
 
 
@@ -459,7 +564,9 @@ def main():
     ok = False
     if not args.no_push:
         ok = publish(html_path, data, data_date)
-    log(f"完成。发布={'成功' if ok else ('跳过' if args.no_push else '未完成')}")
+    log(f"完成。发布={'成功' if ok else ('跳过' if args.no_push else '未完成')}"
+        f"｜微信兜底推送={PUSH_RESULT['state']}"
+        + (f"（{PUSH_RESULT['detail'][:80]}）" if PUSH_RESULT["detail"] else ""))
 
 
 if __name__ == "__main__":

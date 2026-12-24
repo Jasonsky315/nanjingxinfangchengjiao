@@ -3,6 +3,7 @@ name: 南京住宅每日成交简报
 # UTC 12:30 = 北京时间 20:30（排在 20:00 抓取任务之后）
 # GitHub Actions 的 schedule 通常有 5-15 分钟排队延迟，属正常现象
 # 若 20:30 时在线表格里还没有当天数据，脚本会自动调用 cloud_job.py 补抓一次
+# cloud_brief.py 发布后若发现本版被平台「同日重复版本不推微信」抑制，会强制补推一次
 on:
   schedule:
     - cron: '30 12 * * *'
@@ -22,13 +23,14 @@ jobs:
       - name: 下载活页上传助手
         run: curl -sSLO https://getlivepage.com/cli/space.mjs
 
-      - name: 读在线表格 → 生成简报 → 发布固定页面（自动推微信）
+      - name: 读在线表格 → 生成简报 → 发布固定页面 + 微信兜底推送
         env:
           TDOC_TOKEN: ${{ secrets.TDOC_TOKEN }}
           TDOC_FILE_ID: ${{ secrets.TDOC_FILE_ID }}
           TDOC_AUTH_PREFIX: ''
           LIVEPAGE_TOKEN: ${{ secrets.LIVEPAGE_TOKEN }}   # 活页长期 token（sk-space-…），必填
           LIVEPAGE_PAGE_ID: '01MAEB5XSC42Y25ECNREAZN5WA'
+          LIVEPAGE_FORCE_NOTIFY: '1'                      # 发布后校验并强制补推；设 0 可关闭
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}          # 可选；不填则用数据驱动分析
           LLM_BASE_URL: 'https://tokenhub.tencent.com/v1'
           LLM_MODEL: 'hy3'
