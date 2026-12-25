@@ -496,19 +496,42 @@ def next_row(cli, file_id, sheet_id):
 
 
 def has_date(cli, file_id, sheet_name, date_str):
-    """用 find 判断当日数据是否已写入，保证幂等。"""
+    """精确检查「数据日期」列（A 列）是否已写入当日，保证幂等。
+
+    不能用全表 find 判断：历史行的「最新推售时间」等列也可能等于当日，
+    且 find 返回的 content 为 null，会把这类命中误当成当日数据已存在。
+    """
     try:
-        r = cli.call("sheet-mcp", "find",
-                     cli.adapt("sheet-mcp", "find",
-                               {"file_id": file_id,
-                                "search_term": date_str,
-                                "sheet_name": sheet_name}))
+        r = cli.call("sheet-mcp", "get_sheet_info",
+                     cli.adapt("sheet-mcp", "get_sheet_info", {"file_id": file_id}))
         j = cli.find_json(r)
-        if str(j.get("total_results") or "0") not in ("", "0"):
-            return True
-        if j.get("results"):
-            return True
-        return date_str in cli.text_of(r)
+        items = j.get("sheets") or j.get("data", {}).get("sheets") or []
+        if not items and isinstance(j.get("data"), list):
+            items = j["data"]
+        sid, n_rows = None, 0
+        for s in items:
+            title = (s.get("sheet_name") or s.get("title") or s.get("name"))
+            if str(title) == sheet_name:
+                sid = s.get("sheet_id") or s.get("sheetId") or s.get("id")
+                n_rows = int((s.get("used_range") or {}).get("row_count") or 0)
+                break
+        if not sid or n_rows <= 0:
+            return False
+        start = 0
+        while start < n_rows:
+            end = min(start + 800, n_rows) - 1
+            resp = cli.call("sheet-mcp", "get_cell_data", {
+                "file_id": file_id, "sheet_id": sid,
+                "start_row": start, "end_row": end,
+                "start_col": 0, "end_col": 0,
+                "return_csv": True,
+            })
+            text = cli.find_json(resp).get("csv_data") or ""
+            for row in csv.reader(io.StringIO(text)):
+                if row and (row[0] or "").strip()[:10] == date_str:
+                    return True
+            start += 800
+        return False
     except Exception as e:
         log(f"[幂等检查失败] {sheet_name}: {str(e)[:120]}")
         return False
