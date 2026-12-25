@@ -48,13 +48,15 @@ import cloud_job as J  # noqa: E402
 SHEET_CITY = "全市每日汇总"
 SHEET_DIST = "各区每日汇总"
 SHEET_PROJ = "楼盘每日成交"
+SHEET_CERT = "近一月取证楼栋"
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))  # 云端 runner 为 UTC，页面时间统一按北京时间
 
-# 重点分析区域：按网站原始标签匹配，江北新区不与浦口区/六合区归并
+# 重点分析区域：按网站原始标签匹配，不做归并；浦口区只取江北新区(浦口区)，不含六合区
 FOCUS_DISTRICTS = [
-    {"key": "jiangbei", "label": "江北新区", "match": lambda s: s.startswith("江北新区")},
+    {"key": "pukou", "label": "浦口区", "match": lambda s: s == "江北新区(浦口区)"},
     {"key": "jianye", "label": "建邺区", "match": lambda s: s == "建邺区"},
 ]
+CERT_WINDOW_DAYS = 30
 
 DEFAULT_PAGE_ID = "01MAEB5XSC42Y25ECNREAZN5WA"
 ISSUE_BASE = dt.date(2026, 12, 22)
@@ -178,7 +180,74 @@ def build_focus(districts, dist_rows, proj_rows, day_list, pm, date_str, prev_da
     return out
 
 
-def build_data(city_rows, dist_rows, proj_rows, date_str):
+def build_cert_watch(rows, date_str):
+    """近一个月住宅取证及去化：按楼栋汇总取证日期、入网套数、认购/成交与套数去化率。"""
+    cut = (dt.date.fromisoformat(date_str)
+           - dt.timedelta(days=CERT_WINDOW_DAYS)).isoformat()
+    items = []
+    for r in rows:
+        if str(r.get("数据日期") or "").strip()[:10] != date_str:
+            continue
+        cdate = str(r.get("取证日期") or "").strip()[:10]
+        if not cdate or not (cut <= cdate <= date_str):
+            continue
+        sets = n(r.get("取证套数"))
+        book = n(r.get("累计认购"))
+        sold = n(r.get("累计成交"))
+        items.append({
+            "cert_date": cdate,
+            "dist": str(r.get("区域") or "").strip(),
+            "name": str(r.get("楼盘名称") or "").strip(),
+            "promo": str(r.get("推广名") or "").strip(),
+            "building": str(r.get("楼栋") or "").strip(),
+            "sets": sets, "book": book, "sold": sold,
+            "unsold": n(r.get("未售套数")),
+            "rate": round((book + sold) / sets * 100, 1) if sets else 0.0,
+            "book_today": n(r.get("当日认购")),
+            "sold_today": n(r.get("当日成交")),
+        })
+    items.sort(key=lambda x: (x["cert_date"], x["sets"], x["dist"], x["name"], x["building"]),
+               reverse=True)
+
+    by_date, by_dist = defaultdict(lambda: [0, 0, 0, 0]), defaultdict(lambda: [0, 0, 0, 0])
+    for x in items:
+        for bucket, key in ((by_date, x["cert_date"]), (by_dist, x["dist"])):
+            a = bucket[key]
+            a[0] += 1
+            a[1] += x["sets"]
+            a[2] += x["book"]
+            a[3] += x["sold"]
+
+    def pack(bucket, key_name):
+        out = []
+        for k, v in bucket.items():
+            out.append({key_name: k, "buildings": v[0], "sets": v[1],
+                        "book": v[2], "sold": v[3],
+                        "rate": round((v[2] + v[3]) / v[1] * 100, 1) if v[1] else 0.0})
+        return out
+
+    total_sets = sum(x["sets"] for x in items)
+    total_book = sum(x["book"] for x in items)
+    total_sold = sum(x["sold"] for x in items)
+    return {
+        "window_start": cut, "window_end": date_str, "days": CERT_WINDOW_DAYS,
+        "summary": {
+            "buildings": len(items),
+            "projects": len({x["name"] for x in items}),
+            "sets": total_sets, "book": total_book, "sold": total_sold,
+            "unsold": sum(x["unsold"] for x in items),
+            "rate": round((total_book + total_sold) / total_sets * 100, 1) if total_sets else 0.0,
+            "book_today": sum(x["book_today"] for x in items),
+            "sold_today": sum(x["sold_today"] for x in items),
+            "zero_rate_buildings": sum(1 for x in items if x["book"] + x["sold"] == 0),
+        },
+        "by_date": pack(by_date, "date"),
+        "by_dist": sorted(pack(by_dist, "dist"), key=lambda x: (-x["sets"], x["dist"])),
+        "items": items,
+    }
+
+
+def build_data(city_rows, dist_rows, proj_rows, date_str, cert_rows=None):
     city_by_date = {}
     for r in city_rows:
         d = str(r.get("数据日期") or "").strip()[:10]
@@ -235,6 +304,7 @@ def build_data(city_rows, dist_rows, proj_rows, date_str):
         day_list.append({
             "dist": str(r.get("区域") or "").strip(),
             "name": str(r.get("楼盘名称") or "").strip(),
+            "promo": str(r.get("推广名") or "").strip(),
             "pid": str(r.get("项目ID") or "").strip(),
             "book": b, "sold": s, "total": b + s,
             "launch_date": str(r.get("最新推售时间") or "").strip()[:10],
@@ -248,7 +318,7 @@ def build_data(city_rows, dist_rows, proj_rows, date_str):
 
     # 重点楼盘：当月累计
     pm = defaultdict(lambda: {"book": 0, "sold": 0, "total": 0, "dist": "", "name": "",
-                              "pid": "", "launch_date": "", "launch_new": 0,
+                              "promo": "", "pid": "", "launch_date": "", "launch_new": 0,
                               "sold_all": 0, "unsold": 0, "link": ""})
     for r in proj_rows:
         d = str(r.get("数据日期") or "").strip()[:10]
@@ -261,6 +331,7 @@ def build_data(city_rows, dist_rows, proj_rows, date_str):
         p["total"] += n(r.get("今日认购")) + n(r.get("今日成交"))
         p["dist"] = str(r.get("区域") or "").strip()
         p["name"] = str(r.get("楼盘名称") or "").strip()
+        p["promo"] = str(r.get("推广名") or "").strip()
         p["pid"] = str(r.get("项目ID") or "").strip()
         p["launch_date"] = str(r.get("最新推售时间") or "").strip()[:10]
         p["launch_new"] = n(r.get("最新推售套数"))
@@ -332,6 +403,7 @@ def build_data(city_rows, dist_rows, proj_rows, date_str):
             ym, city_total, m_book + m_sold, chg),
         "top_projects_day": top_day,
         "top_projects_month": top_month,
+        "cert_watch": build_cert_watch(cert_rows or [], date_str),
         "daily_trend": daily_trend,
         "monthly_trend": monthly_trend,
     }
@@ -355,7 +427,8 @@ def _manifest(data, date_str):
             {"id": "overview", "title": "今日三句话", "anchor": "overview"},
             {"id": "city", "title": "全市成交", "anchor": "city"},
             {"id": "districts", "title": "各区成交", "anchor": "districts"},
-            {"id": "focus", "title": "江北新区与建邺区", "anchor": "focus"},
+            {"id": "focus", "title": "浦口区与建邺区", "anchor": "focus"},
+            {"id": "cert", "title": "近一月取证与去化", "anchor": "cert"},
             {"id": "projects", "title": "重点楼盘", "anchor": "projects"},
             {"id": "trend", "title": "成交趋势", "anchor": "trend"},
             {"id": "notes", "title": "口径说明", "anchor": "notes"},
@@ -541,13 +614,21 @@ def main():
 
     dist_rows = read_sheet(cli, fid, SHEET_DIST)
     proj_rows = read_sheet(cli, fid, SHEET_PROJ)
-    log(f"读取完成：全市 {len(city_rows)} 行、各区 {len(dist_rows)} 行、楼盘 {len(proj_rows)} 行")
+    try:
+        cert_rows = read_sheet(cli, fid, SHEET_CERT)
+    except RuntimeError:
+        cert_rows = []  # 子表尚未建立时降级为空，不影响主流程
+    log(f"读取完成：全市 {len(city_rows)} 行、各区 {len(dist_rows)} 行、楼盘 {len(proj_rows)} 行、"
+        f"取证楼栋 {len(cert_rows)} 行")
 
-    data = build_data(city_rows, dist_rows, proj_rows, data_date)
+    data = build_data(city_rows, dist_rows, proj_rows, data_date, cert_rows)
     c = data["city"]
     log(f"全市：认购 {c['book']}、成交 {c['sold']}、合计 {c['total']}；"
         f"活跃楼盘 {c['active_projects']} / 监测 {c['total_projects']}；"
         f"当月累计 {data['month']['total']}；数据日 {len(data['daily_trend'])} 天")
+    cw = data["cert_watch"]["summary"]
+    log(f"近 {CERT_WINDOW_DAYS} 天取证住宅楼栋 {cw['buildings']} 栋 / {cw['projects']} 个楼盘，"
+        f"入网 {cw['sets']} 套，套数去化率 {cw['rate']}%")
 
     out_dir = Path(os.environ.get("NJ_BRIEF_DIR") or (HERE / "简报数据"))
     out_dir.mkdir(parents=True, exist_ok=True)

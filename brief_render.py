@@ -26,6 +26,15 @@ def e(s):
     return html.escape(str(s if s is not None else ""))
 
 
+def display_name(x):
+    """备案名后附括号标注推广名；推广名缺失或与备案名相同时只显示备案名。"""
+    name = str(x.get("name") or "").strip()
+    promo = str(x.get("promo") or "").strip()
+    if promo and promo != name:
+        return f"{name}（{promo}）"
+    return name
+
+
 def llm_analysis(data):
     """调用大模型生成三句话结论 + 重点楼盘归因，返回 dict。失败返回 None。"""
     if not LLM_API_KEY:
@@ -110,7 +119,7 @@ def fallback_analysis(data):
 
 
 def focus_analysis(data, ai=None):
-    """江北新区 / 建邺区概括分析：优先用大模型结果，否则纯数据驱动。"""
+    """浦口区 / 建邺区概括分析：优先用大模型结果，否则纯数据驱动。"""
     ai_focus = (ai or {}).get("focus") or {}
     out = {}
     ym = data["month"]["ym"]
@@ -137,7 +146,7 @@ def focus_analysis(data, ai=None):
         )
         if f["top_day"]:
             lead = "、".join(
-                f"{p['name']} {p['total']} 套（认购 {p['book']} / 成交 {p['sold']}）"
+                f"{display_name(p)} {p['total']} 套（认购 {p['book']} / 成交 {p['sold']}）"
                 for p in f["top_day"][:3]
             )
             top_n = f["top_day"][:3]
@@ -145,10 +154,10 @@ def focus_analysis(data, ai=None):
             conc = f"，前 {len(top_n)} 个楼盘合计 {top3} 套、占该区当日 {round(top3 / d['total'] * 100, 1)}%" if d["total"] else ""
             bits.append(f"当日楼盘前列：{lead}{conc}")
         if f["top_month"]:
-            lead_m = "、".join(f"{p['name']} {p['total']} 套" for p in f["top_month"][:3])
+            lead_m = "、".join(f"{display_name(p)} {p['total']} 套" for p in f["top_month"][:3])
             bits.append(f"当月累计前列：{lead_m}")
-        if f["key"] == "jiangbei":
-            bits.append("江北新区为功能区，与浦口区、六合区按原始标签分列，未做归并")
+        if f["key"] == "pukou":
+            bits.append("按网站原始标签「江北新区(浦口区)」统计，不含六合区，与「浦口区」标签分列、未做归并")
         out[label] = "；".join(bits) + "。"
     return out
 
@@ -204,7 +213,7 @@ def render_focus_table(rows, when):
     if not rows:
         return f'<div class="empty"><b>暂无有成交楼盘</b>{when}该区域无新建商品住宅认购或成交记录。</div>'
     tr = "".join(
-        f"<tr><td class='rk'>{i:02d}</td><td>{e(x['name'])}</td><td>{e(x['dist'])}</td>"
+        f"<tr><td class='rk'>{i:02d}</td><td>{e(display_name(x))}</td><td>{e(x['dist'])}</td>"
         f"<td>{x['book']}</td><td>{x['sold']}</td><td class='n'>{x['total']}</td></tr>"
         for i, x in enumerate(rows, 1)
     )
@@ -214,13 +223,13 @@ def render_focus_table(rows, when):
 
 
 def render_focus(data, ai=None):
-    """江北新区 / 建邺区专题：当日与当月 TOP10 楼盘 + 概括分析。"""
+    """浦口区 / 建邺区专题：当日与当月 TOP10 楼盘 + 概括分析。"""
     focus = data.get("focus_districts") or []
     if not focus:
         return ""
     summary = focus_analysis(data, ai)
     d_short, ym = data["meta"]["data_date"], data["month"]["ym"]
-    out = ['<section id="focus" data-track-section="focus"><h2>重点区域：江北新区 / 建邺区</h2>']
+    out = ['<section id="focus" data-track-section="focus"><h2>重点区域：浦口区 / 建邺区</h2>']
     for f in focus:
         d, m = f["day"], f["month"]
         out.append('<div class="focus-block">')
@@ -239,8 +248,87 @@ def render_focus(data, ai=None):
         out.append(f'<h4 class="subhead">当月成交前10楼盘（实际 {len(f["top_month"])} 个 · {e(ym)} 累计）</h4>')
         out.append(render_focus_table(f["top_month"], f"{e(ym)} 月"))
         out.append('</div>')
-    out.append('<p class="rule-note"><b>分列口径</b>　江北新区按网站原始标签「江北新区(浦口区)」「江北新区(六合区)」统计，'
-               '与浦口区、六合区分列，不做归并；榜单按认购+成交合计降序，单位：套，仅含新建商品住宅。</p>')
+    out.append('<p class="rule-note"><b>分列口径</b>　浦口区按网站原始标签「江北新区(浦口区)」统计，'
+               '不再纳入「江北新区(六合区)」，与「浦口区」等标签分列、不做归并；'
+               '榜单按认购+成交合计降序，单位：套，仅含新建商品住宅。</p>')
+    out.append('</section>')
+    return "\n".join(out)
+
+
+def cert_analysis(cert):
+    """近一月取证与去化的纯数据概括。"""
+    s = cert["summary"]
+    if not s["buildings"]:
+        return "统计窗口内暂无新建商品住宅取证楼栋记录。"
+    bits = [
+        f"近 {cert['days']} 天（{cert['window_start']} 至 {cert['window_end']}）"
+        f"共 {s['buildings']} 栋住宅取证，涉及 {s['projects']} 个楼盘，入网 {s['sets']} 套"
+    ]
+    bits.append(
+        f"截至数据日累计认购 {s['book']} 套、成交 {s['sold']} 套，"
+        f"未售 {s['unsold']} 套，按套数口径整体去化率 {s['rate']}%"
+    )
+    if s["book_today"] or s["sold_today"]:
+        bits.append(f"其中当日新增认购 {s['book_today']} 套、成交 {s['sold_today']} 套")
+    else:
+        bits.append("当日这批取证楼栋无新增认购与成交")
+    if s["zero_rate_buildings"]:
+        bits.append(f"{s['zero_rate_buildings']} 栋尚未产生认购或成交")
+    if cert["by_dist"]:
+        top = cert["by_dist"][:3]
+        bits.append("入网套数前三区域：" + "、".join(
+            f"{x['dist']} {x['sets']} 套（{x['buildings']} 栋）" for x in top))
+    if cert["by_date"]:
+        recent = max(cert["by_date"], key=lambda x: x["date"])
+        bits.append(f"最近取证日 {recent['date']}，当日 {recent['buildings']} 栋、入网 {recent['sets']} 套")
+    return "；".join(bits) + "。"
+
+
+def render_cert_watch(data):
+    """近一月新建商品住宅取证及去化模块（楼栋级，仅住宅，不含车位）。"""
+    cert = data.get("cert_watch") or {}
+    s = cert.get("summary") or {}
+    if not cert or not s.get("buildings"):
+        return ('<section id="cert" data-track-section="cert"><h2>近一月取证与去化</h2>'
+                '<div class="empty"><b>暂无近一月住宅取证楼栋</b>'
+                '统计窗口内无新建商品住宅楼栋入网取证记录。</div></section>')
+    out = ['<section id="cert" data-track-section="cert"><h2>近一月取证与去化</h2>']
+    out.append(
+        f'<p class="focus-note">{e(cert_analysis(cert))}</p>'
+        '<dl class="focus-kpis">'
+        f'<div><dt>取证楼栋</dt><dd>{s["buildings"]}<small>栋 · {s["projects"]} 个楼盘</small></dd></div>'
+        f'<div><dt>入网套数</dt><dd>{s["sets"]}<small>套 · 仅住宅</small></dd></div>'
+        f'<div><dt>套数去化率</dt><dd>{s["rate"]}%<small>累计认购 {s["book"]} / 成交 {s["sold"]}</small></dd></div>'
+        '</dl>'
+    )
+    # 按取证日期汇总
+    date_rows = "".join(
+        f"<tr><td>{e(x['date'])}</td><td>{x['buildings']}</td><td>{x['sets']}</td>"
+        f"<td>{x['book']}</td><td>{x['sold']}</td><td class='n'>{x['rate']}%</td></tr>"
+        for x in cert["by_date"]
+    )
+    out.append('<h4 class="subhead">按取证日期汇总</h4>')
+    out.append('<div class="tw"><table><thead><tr><th>取证日期</th><th>楼栋</th><th>入网套数</th>'
+               '<th>累计认购</th><th>累计成交</th><th>套数去化率</th></tr></thead>'
+               f'<tbody>{date_rows}</tbody></table></div>')
+
+    # 楼栋明细
+    tr = "".join(
+        f"<tr><td>{e(x['cert_date'])}</td><td>{e(display_name(x))}</td>"
+        f"<td>{e(x['building'])}</td><td>{e(x['dist'])}</td><td>{x['sets']}</td>"
+        f"<td>{x['book']}</td><td>{x['sold']}</td><td>{x['unsold']}</td>"
+        f"<td class='n'>{x['rate']}%</td><td>{x['book_today']}/{x['sold_today']}</td></tr>"
+        for x in cert["items"]
+    )
+    out.append(f'<h4 class="subhead">楼栋明细（{len(cert["items"])} 栋 · 按取证日期降序）</h4>')
+    out.append('<div class="tw"><table><thead><tr><th>取证日期</th><th>楼盘（备案名 / 推广名）</th>'
+               '<th>楼栋</th><th>区域</th><th>入网套数</th><th>累计认购</th><th>累计成交</th>'
+               '<th>未售</th><th>套数去化率</th><th>当日认购/成交</th></tr></thead>'
+               f'<tbody>{tr}</tbody></table></div>')
+    out.append('<p class="rule-note"><b>取证口径</b>　取证日期取楼栋入网（预售/现售）日期，'
+               f'窗口为 {e(cert["window_start"])} 至 {e(cert["window_end"])}（近 {cert["days"]} 天，含当日）；'
+               '仅统计新建商品住宅楼栋，已排除车库、车位、储藏、商业等非住宅记录；'
+               '套数去化率 =（累计认购 + 累计成交）÷ 入网套数，「当日认购/成交」为对应取证楼栋当日新增值。</p>')
     out.append('</section>')
     return "\n".join(out)
 
@@ -278,7 +366,7 @@ def render_html(data, ai, issue_no):
 
     # 楼盘表
     top_rows = "".join(
-        f"<tr><td>{e(x['name'])}</td><td>{e(x['dist'])}</td><td>{x['book']}</td>"
+        f"<tr><td>{e(display_name(x))}</td><td>{e(x['dist'])}</td><td>{x['book']}</td>"
         f"<td>{x['sold']}</td><td class='n'>{x['total']}</td></tr>"
         for x in top
     )
@@ -289,15 +377,16 @@ def render_html(data, ai, issue_no):
     for i, p in enumerate(top, 1):
         why = analysis.get(p["name"]) or fallback_analysis(data).get(p["name"], "暂无公开信息。")
         plist.append(
-            f'<li><div class="pname"><span class="num">{i:02d}</span>{e(p["name"])}</div>'
+            f'<li><div class="pname"><span class="num">{i:02d}</span>{e(display_name(p))}</div>'
             f'<p class="pmeta">{e(p["dist"])} · 认购 {p["book"]} / 成交 {p["sold"]} · '
             f'最新推售 {e(p["launch_date"] or "-")} / {p["launch_new"] or 0} 套</p>'
             f'<p class="pwhy"><b>数据解读：</b>{e(why)}</p></li>'
         )
     plist_html = "".join(plist)
 
-    # 重点区域（江北新区 / 建邺区）
+    # 重点区域（浦口区 / 建邺区）与近一月取证监测
     focus_html = render_focus(data, ai)
+    cert_html = render_cert_watch(data)
 
     # 趋势
     svg = render_trend_svg(data["daily_trend"])
@@ -421,6 +510,7 @@ table{font-size:13px}th,td{padding:8px 2px}}
  <p class="rule-note"><b>口径提示</b>　江北新区为功能区，与浦口区/六合区存在统计重叠，按网站原始标签分列，不做归并。</p>
 </section>
 {focus_html}
+{cert_html}
 <section id="projects" data-track-section="projects"><h2>重点楼盘</h2>
  <div class="tw"><table><thead><tr><th>楼盘</th><th>区域</th><th>认购</th><th>成交</th><th>合计</th></tr></thead>
  <tbody>{top_rows}</tbody></table></div>
@@ -430,7 +520,7 @@ table{font-size:13px}th,td{padding:8px 2px}}
 </section>
 <section id="trend" data-track-section="trend">{trend_html}</section>
 <section id="notes" data-track-section="notes"><h2>口径说明</h2>
- <p style="font-size:14px;color:var(--dim)">统计对象为新建商品住宅。项目层要求用途含「住宅」，楼栋层排除车库、车位、地库、地下、储藏、商业、商铺、门面、办公、酒店、人防等非住宅记录。项目级「今日认购/成交」会把地下车库计入，本简报一律使用楼栋级住宅数据汇总，不含车位。</p>
+ <p style="font-size:14px;color:var(--dim)">统计对象为新建商品住宅。项目层要求用途含「住宅」，楼栋层排除车库、车位、地库、地下、储藏、商业、商铺、门面、办公、酒店、人防等非住宅记录。项目级「今日认购/成交」会把地下车库计入，本简报一律使用楼栋级住宅数据汇总，不含车位。楼盘名称以备案名为主，括号内为推广名（推广名与备案名相同或缺失时不标注）。</p>
  <p class="rule-note"><b>时点说明</b>　「今日认购/成交」为网站实时值，抓取时点后仍可能变动；本简报以 {e(m.get('captured_at') or '当日')} 的抓取数据为准。本版实际推送时间 {e(m.get('pushed_at_full') or m.get('pushed_at') or '—')}（北京时间），非固定时点。</p>
 </section>
 <section id="sources" data-track-section="sources"><h2>信息来源</h2>

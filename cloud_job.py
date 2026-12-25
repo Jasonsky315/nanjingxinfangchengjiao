@@ -67,14 +67,19 @@ NON_RESIDENTIAL_KEYWORDS = [
 # 腾讯文档 MCP 端点
 TDOC_MAIN = "https://docs.qq.com/openapi/mcp"
 TDOC_SHEET = "https://docs.qq.com/api/v6/sheet/mcp"
-SHEET_NAMES = ["全市每日汇总", "各区每日汇总", "楼盘每日成交"]
+SHEET_NAMES = ["全市每日汇总", "各区每日汇总", "楼盘每日成交", "近一月取证楼栋"]
 
 CITY_HEADER = ["数据日期", "住宅项目数", "有认购项目数", "有成交项目数",
                "今日认购合计", "今日成交合计", "今日销售合计", "住宅楼栋数", "抓取时间"]
 DIST_HEADER = ["数据日期", "区域", "认购", "成交", "销售合计", "活跃楼盘数"]
 PROJ_HEADER = ["数据日期", "区域", "楼盘名称", "项目ID", "今日认购", "今日成交",
                "今日销售合计", "累计认购", "累计成交", "未售套数",
-               "住宅推售套数合计", "最新推售时间", "最新推售套数", "住宅楼栋数"]
+               "住宅推售套数合计", "最新推售时间", "最新推售套数", "住宅楼栋数",
+               "推广名"]
+CERT_HEADER = ["数据日期", "取证日期", "区域", "楼盘名称", "推广名", "项目ID",
+               "楼栋", "取证套数", "累计认购", "累计成交", "未售套数",
+               "套数去化率(%)", "当日认购", "当日成交"]
+CERT_WINDOW_DAYS = 30  # 近一个月取证窗口（含数据当日）
 
 
 def log(msg):
@@ -224,7 +229,10 @@ def is_residential_building(name):
 def aggregate(data_date, projects, buildings, captured_at):
     by_id = {str(p["prjId"]): p for p in projects}
     proj_rows, dist_agg = [], defaultdict(lambda: [0, 0, 0, 0])
+    cert_rows = []
     building_count = 0
+    cert_start = (dt.date.fromisoformat(data_date)
+                  - dt.timedelta(days=CERT_WINDOW_DAYS)).isoformat()
 
     for pid, arr in buildings.items():
         p = by_id.get(pid)
@@ -236,6 +244,7 @@ def aggregate(data_date, projects, buildings, captured_at):
         building_count += len(res)
         dist = (p.get("dist") or "").strip()
         pname = (p.get("projectName") or "").strip()
+        promo = (p.get("promotionName") or "").strip()
         booked_today = sum(to_int(b.get("bookedSetsToday")) for b in res)
         sold_today = sum(to_int(b.get("soldSetsToday")) for b in res)
         booked_all = sum(to_int(b.get("bookedSets")) for b in res)
@@ -250,7 +259,7 @@ def aggregate(data_date, projects, buildings, captured_at):
         proj_rows.append([
             data_date, dist, pname, pid, booked_today, sold_today,
             booked_today + sold_today, booked_all, sold_all, unsold,
-            launch_sets, latest_date, latest_sets, len(res),
+            launch_sets, latest_date, latest_sets, len(res), promo,
         ])
         a = dist_agg[dist]
         a[0] += booked_today
@@ -258,7 +267,27 @@ def aggregate(data_date, projects, buildings, captured_at):
         a[2] += booked_today + sold_today
         a[3] += 1 if (booked_today or sold_today) else 0
 
+        # 近一个月取证住宅楼栋明细（仅住宅楼栋，取证日期取楼栋 saleDate）
+        for b in res:
+            cdate = (b.get("saleDate") or "").strip()[:10]
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", cdate):
+                continue
+            if not (cert_start <= cdate <= data_date):
+                continue
+            c_sets = to_int(b.get("allSets"))
+            c_book = to_int(b.get("bookedSets"))
+            c_sold = to_int(b.get("soldSets"))
+            c_unsold = to_int(b.get("unsoldSets"))
+            rate = round((c_book + c_sold) / c_sets * 100, 1) if c_sets else 0.0
+            cert_rows.append([
+                data_date, cdate, dist, pname, promo, pid,
+                (b.get("buildingName") or "").strip(),
+                c_sets, c_book, c_sold, c_unsold, rate,
+                to_int(b.get("bookedSetsToday")), to_int(b.get("soldSetsToday")),
+            ])
+
     proj_rows.sort(key=lambda r: (-r[6], r[1], r[2]))
+    cert_rows.sort(key=lambda r: (r[1], r[7], r[2], r[3], r[6]), reverse=True)
     dist_rows = [[data_date, k, v[0], v[1], v[2], v[3]]
                  for k, v in sorted(dist_agg.items(), key=lambda t: -t[1][2])]
     booked = sum(v[0] for v in dist_agg.values())
@@ -267,7 +296,7 @@ def aggregate(data_date, projects, buildings, captured_at):
                 sum(1 for r in proj_rows if r[4] > 0),
                 sum(1 for r in proj_rows if r[5] > 0),
                 booked, sold, booked + sold, building_count, captured_at]
-    return city_row, dist_rows, proj_rows
+    return city_row, dist_rows, proj_rows, cert_rows
 
 
 # ---------------------------------------------------------------- 腾讯文档 MCP
@@ -433,7 +462,7 @@ def sheet_map(cli, file_id):
 
 
 def ensure_sheets(cli, file_id):
-    """确保三张子表存在，返回 {名称: sheet_id}。"""
+    """确保四张子表存在，返回 {名称: sheet_id}。"""
     m = sheet_map(cli, file_id)
     for name in SHEET_NAMES:
         if name in m:
@@ -441,7 +470,7 @@ def ensure_sheets(cli, file_id):
         cli.call("sheet-mcp", "add_sheet",
                  cli.adapt("sheet-mcp", "add_sheet",
                            {"file_id": file_id, "name": name,
-                            "row_count": 2000, "append_index": True}))
+                            "row_count": 5000, "append_index": True}))
         log(f"新建子表：{name}")
     m = sheet_map(cli, file_id)
     missing = [n for n in SHEET_NAMES if n not in m]
@@ -523,13 +552,15 @@ def append_csv(cli, file_id, sheet_id, header, rows, start_row):
                             "values": values[i:i + 500]}))
 
 
-def write_to_tdoc(cli, file_id, city_row, dist_rows, proj_rows, write_all, force, date_str):
+def write_to_tdoc(cli, file_id, city_row, dist_rows, proj_rows, cert_rows,
+                  write_all, force, date_str):
     sheets = ensure_sheets(cli, file_id)
     plan = [
         (SHEET_NAMES[0], CITY_HEADER, [city_row]),
         (SHEET_NAMES[1], DIST_HEADER, dist_rows),
         (SHEET_NAMES[2], PROJ_HEADER,
          proj_rows if write_all else [r for r in proj_rows if r[6] > 0]),
+        (SHEET_NAMES[3], CERT_HEADER, cert_rows),
     ]
     for name, header, rows in plan:
         sid = sheets[name]
@@ -546,7 +577,7 @@ def start_row_ok(cli, file_id, sheet_name, date_str):
 
 
 # ---------------------------------------------------------------- 本地产物
-def save_local(out_dir, date_str, city_row, dist_rows, proj_rows, snapshot):
+def save_local(out_dir, date_str, city_row, dist_rows, proj_rows, cert_rows, snapshot):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     for fname, header, rows in [
@@ -554,6 +585,7 @@ def save_local(out_dir, date_str, city_row, dist_rows, proj_rows, snapshot):
         ("各区每日汇总.csv", DIST_HEADER, dist_rows),
         ("楼盘每日成交.csv", PROJ_HEADER, [r for r in proj_rows if r[6] > 0]),
         ("楼盘每日成交_全量.csv", PROJ_HEADER, proj_rows),
+        ("近一月取证楼栋.csv", CERT_HEADER, cert_rows),
     ]:
         with open(out / f"{date_str}_{fname}", "w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
@@ -600,15 +632,17 @@ def main():
         "projects_total": len(projects), "projects": projects,
         "buildings": buildings, "errors": errors,
     }
-    city_row, dist_rows, proj_rows = aggregate(data_date, projects, buildings, captured_at)
+    city_row, dist_rows, proj_rows, cert_rows = aggregate(data_date, projects, buildings, captured_at)
     log(f"全市：认购 {city_row[4]} 套，成交 {city_row[5]} 套，合计 {city_row[6]} 套；"
-        f"住宅楼盘 {city_row[1]} 个，住宅楼栋 {city_row[7]} 条；各区 {len(dist_rows)} 个")
+        f"住宅楼盘 {city_row[1]} 个，住宅楼栋 {city_row[7]} 条；各区 {len(dist_rows)} 个；"
+        f"近 {CERT_WINDOW_DAYS} 天取证住宅楼栋 {len(cert_rows)} 条")
 
-    snap_path = save_local(out_dir, data_date, city_row, dist_rows, proj_rows, snapshot)
+    snap_path = save_local(out_dir, data_date, city_row, dist_rows, proj_rows, cert_rows, snapshot)
     print(f"RESULT_JSON={json.dumps({'date': data_date, 'projects': city_row[1],
                                      'buildings': city_row[7], 'booked': city_row[4],
                                      'sold': city_row[5], 'districts': len(dist_rows),
                                      'active_projects': len([r for r in proj_rows if r[6] > 0]),
+                                     'cert_buildings': len(cert_rows),
                                      'errors': len(errors), 'snapshot': str(snap_path)},
                                     ensure_ascii=False)}", flush=True)
     if dry:
@@ -620,7 +654,8 @@ def main():
         raise RuntimeError("缺少 TDOC_TOKEN：请到 https://docs.qq.com/open/auth/mcp.html 获取个人 Token")
     cli = TDocClient(token, os.environ.get("TDOC_AUTH_PREFIX", "").strip())
     fid = ensure_file_id(cli, os.environ.get("TDOC_FILE_ID", "").strip())
-    write_to_tdoc(cli, fid, city_row, dist_rows, proj_rows, write_all, force, data_date)
+    write_to_tdoc(cli, fid, city_row, dist_rows, proj_rows, cert_rows,
+                  write_all, force, data_date)
     log(f"完成。在线表格 file_id={fid}")
 
 
