@@ -523,6 +523,24 @@ def ensure_wechat_push(token, page_id, data, date_str, version_seq=None):
         return True, "已强制补推（平台回执 pushed=true）"
     if "送到" in text or "已送达" in text:
         return True, "已强制补推：" + text[:160].replace("\n", " ")
+    # auto_push 的记录可能比发布回执晚几百毫秒落库；此时 history 尚未查到本版，
+    # 兜底 force 推送会被平台以「这一版已经推到过」去重拒绝。复查历史确认即可。
+    if "已经推到过" in text or "已经推过" in text:
+        try:
+            hist2 = _mcp_call(token, "notify",
+                              {"action": "history", "page_id": page_id, "limit": 10})
+            recs2 = _result_records(hist2)
+            if version_seq is not None:
+                done2 = [r for r in recs2
+                         if r.get("version") == version_seq and r.get("status") == "sent"]
+            else:
+                done2 = [r for r in recs2 if r.get("status") == "sent"]
+            if done2:
+                return True, (f"平台 auto_push 已送达本版 V{done2[0].get('version', '?')}"
+                              f"（送达 {done2[0].get('delivered', '?')} 人），兜底无需重发")
+        except Exception:
+            pass
+        return True, "平台提示本版已推送过（同版去重抑制），视为已送达"
     return False, "兜底推送未确认送达：" + (text[:200].replace("\n", " ") or "无回执")
 
 
