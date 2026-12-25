@@ -301,17 +301,6 @@ def render_cert_watch(data):
         f'<div><dt>套数去化率</dt><dd>{s["rate"]}%<small>累计认购 {s["book"]} / 成交 {s["sold"]}</small></dd></div>'
         '</dl>'
     )
-    # 按取证日期汇总
-    date_rows = "".join(
-        f"<tr><td>{e(x['date'])}</td><td>{x['buildings']}</td><td>{x['sets']}</td>"
-        f"<td>{x['book']}</td><td>{x['sold']}</td><td class='n'>{x['rate']}%</td></tr>"
-        for x in cert["by_date"]
-    )
-    out.append('<h4 class="subhead">按取证日期汇总</h4>')
-    out.append('<div class="tw"><table><thead><tr><th>取证日期</th><th>楼栋</th><th>入网套数</th>'
-               '<th>累计认购</th><th>累计成交</th><th>套数去化率</th></tr></thead>'
-               f'<tbody>{date_rows}</tbody></table></div>')
-
     # 楼栋明细
     tr = "".join(
         f"<tr><td>{e(x['cert_date'])}</td><td>{e(display_name(x))}</td>"
