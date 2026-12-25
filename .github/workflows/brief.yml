@@ -23,6 +23,15 @@ jobs:
       - name: 下载活页上传助手
         run: curl -sSLO https://getlivepage.com/cli/space.mjs
 
+      # 先按最新时点抓取并覆盖更新当日数据，避免 20:00 抓取排队延迟时简报读到旧数
+      - name: 刷新当日数据（覆盖更新在线表格）
+        env:
+          TDOC_TOKEN: ${{ secrets.TDOC_TOKEN }}
+          TDOC_FILE_ID: ${{ secrets.TDOC_FILE_ID }}
+          TDOC_AUTH_PREFIX: ''
+          NJ_WRITE_ALL: '0'
+        run: python cloud_job.py
+
       - name: 读在线表格 → 生成简报 → 发布固定页面 + 微信兜底推送
         env:
           TDOC_TOKEN: ${{ secrets.TDOC_TOKEN }}
