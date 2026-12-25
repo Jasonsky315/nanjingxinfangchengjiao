@@ -562,6 +562,35 @@ def clear_today_rows(cli, file_id, sheet_id, sheet_name, date_str):
     return len(idxs)
 
 
+def ensure_header(cli, file_id, sheet_id, sheet_name, header):
+    """确保第 0 行表头包含当前全部列（新增列时补齐，不动数据行）。"""
+    try:
+        resp = cli.call("sheet-mcp", "get_cell_data", {
+            "file_id": file_id, "sheet_id": sheet_id,
+            "start_row": 0, "end_row": 0,
+            "start_col": 0, "end_col": max(len(header) - 1, 0),
+            "return_csv": True,
+        })
+        text = cli.find_json(resp).get("csv_data") or ""
+        cur = next(csv.reader(io.StringIO(text)), [])
+        cur = [c.strip() for c in cur]
+        while cur and not cur[-1]:
+            cur.pop()
+        if cur == header:
+            return False
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="\n").writerow(header)
+        cli.call("sheet-mcp", "set_range_value_by_csv",
+                 cli.adapt("sheet-mcp", "set_range_value_by_csv", {
+                     "file_id": file_id, "sheet_id": sheet_id,
+                     "csv_data": buf.getvalue(), "start_row": 0, "start_col": 0}))
+        log(f"{sheet_name}：补齐表头（{len(cur)} → {len(header)} 列）")
+        return True
+    except Exception as e:
+        log(f"[表头检查失败] {sheet_name}: {str(e)[:120]}")
+        return False
+
+
 def append_csv(cli, file_id, sheet_id, header, rows, start_row):
     """用 set_range_value_by_csv 批量追加；失败则回退到 set_range_value。"""
     if not rows:
@@ -612,6 +641,7 @@ def write_to_tdoc(cli, file_id, city_row, dist_rows, proj_rows, cert_rows,
     ]
     for name, header, rows in plan:
         sid = sheets[name]
+        ensure_header(cli, file_id, sid, name, header)
         # 当日数据每次抓取都覆盖更新为最新快照，避免同日重复追加导致简报重复统计
         removed = clear_today_rows(cli, file_id, sid, name, date_str)
         start = next_row(cli, file_id, sid)
