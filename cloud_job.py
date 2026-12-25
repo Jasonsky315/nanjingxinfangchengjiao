@@ -495,8 +495,8 @@ def next_row(cli, file_id, sheet_id):
     return 0
 
 
-def has_date(cli, file_id, sheet_name, date_str):
-    """精确检查「数据日期」列（A 列）是否已写入当日，保证幂等。
+def date_row_indexes(cli, file_id, sheet_name, date_str):
+    """返回 A 列「数据日期」等于 date_str 的 0-based 行号列表。
 
     不能用全表 find 判断：历史行的「最新推售时间」等列也可能等于当日，
     且 find 返回的 content 为 null，会把这类命中误当成当日数据已存在。
@@ -516,7 +516,8 @@ def has_date(cli, file_id, sheet_name, date_str):
                 n_rows = int((s.get("used_range") or {}).get("row_count") or 0)
                 break
         if not sid or n_rows <= 0:
-            return False
+            return []
+        found = []
         start = 0
         while start < n_rows:
             end = min(start + 800, n_rows) - 1
@@ -527,14 +528,38 @@ def has_date(cli, file_id, sheet_name, date_str):
                 "return_csv": True,
             })
             text = cli.find_json(resp).get("csv_data") or ""
-            for row in csv.reader(io.StringIO(text)):
+            for offset, row in enumerate(csv.reader(io.StringIO(text))):
                 if row and (row[0] or "").strip()[:10] == date_str:
-                    return True
+                    found.append(start + offset)
             start += 800
-        return False
+        return found
     except Exception as e:
-        log(f"[幂等检查失败] {sheet_name}: {str(e)[:120]}")
-        return False
+        log(f"[日期列检查失败] {sheet_name}: {str(e)[:120]}")
+        return []
+
+
+def has_date(cli, file_id, sheet_name, date_str):
+    return bool(date_row_indexes(cli, file_id, sheet_name, date_str))
+
+
+def clear_today_rows(cli, file_id, sheet_id, sheet_name, date_str):
+    """删除当日已写入的行，便于用最新抓取结果覆盖更新（历史日期不动）。"""
+    idxs = date_row_indexes(cli, file_id, sheet_name, date_str)
+    if not idxs:
+        return 0
+    spans = []
+    for i in idxs:
+        if spans and i == spans[-1][0] + spans[-1][1]:
+            spans[-1] = (spans[-1][0], spans[-1][1] + 1)
+        else:
+            spans.append((i, 1))
+    for start, count in reversed(spans):
+        cli.call("sheet-mcp", "delete_dimension",
+                 cli.adapt("sheet-mcp", "delete_dimension", {
+                     "file_id": file_id, "sheet_id": sheet_id,
+                     "dimension_type": "row", "index": start, "count": count}))
+    log(f"{sheet_name}：清除当日旧行 {len(idxs)} 行（{len(spans)} 段）")
+    return len(idxs)
 
 
 def append_csv(cli, file_id, sheet_id, header, rows, start_row):
@@ -587,16 +612,12 @@ def write_to_tdoc(cli, file_id, city_row, dist_rows, proj_rows, cert_rows,
     ]
     for name, header, rows in plan:
         sid = sheets[name]
-        if not force and start_row_ok(cli, file_id, name, date_str):
-            log(f"{name}：当日数据已存在，跳过（NJ_FORCE=1 可重写）")
-            continue
+        # 当日数据每次抓取都覆盖更新为最新快照，避免同日重复追加导致简报重复统计
+        removed = clear_today_rows(cli, file_id, sid, name, date_str)
         start = next_row(cli, file_id, sid)
         append_csv(cli, file_id, sid, header, rows, start)
-        log(f"{name}：写入 {len(rows)} 行（起始行 {start}）")
-
-
-def start_row_ok(cli, file_id, sheet_name, date_str):
-    return has_date(cli, file_id, sheet_name, date_str)
+        log(f"{name}：写入 {len(rows)} 行（起始行 {start}"
+            + (f"，覆盖旧行 {removed} 行" if removed else "") + "）")
 
 
 # ---------------------------------------------------------------- 本地产物
